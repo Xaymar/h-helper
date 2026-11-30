@@ -6,33 +6,28 @@ namespace HHelper.Core.Tests;
 
 public class FanCurveValidatorTests
 {
-    private static readonly FanCurve Factory = new([50, 55, 60, 65, 70, 75], [0, 40, 50, 60, 70, 80, 100]);
+    // Shibela's live CPU table.
+    private static readonly FanCurve Factory = new([55, 64, 73, 76, 82, 88], [38, 43, 48, 54, 60, 70], 85);
 
     [Fact]
-    public void FactoryCurveIsValid() => Assert.Null(FanCurveValidator.Validate(Factory, Factory, 5));
+    public void FactoryCurveIsValid() => Assert.Null(FanCurveValidator.Validate(Factory.Speeds, Factory, 10));
+
+    [Fact]
+    public void FasterCurveIsValid() => Assert.Null(FanCurveValidator.Validate([50, 55, 60, 70, 80, 100], Factory, 10));
+
+    [Fact]
+    public void QuieterWithinMarginIsValid() => Assert.Null(FanCurveValidator.Validate([38, 38, 38, 44, 50, 70], Factory, 10));
 
     [Theory]
-    [InlineData(new byte[] { 50, 55, 55, 65, 70, 75 }, "higher")]
-    [InlineData(new byte[] { 44, 55, 60, 65, 70, 75 }, "outside")]
-    [InlineData(new byte[] { 50, 55, 60, 65, 70, 81 }, "outside")]
-    [InlineData(new byte[] { 50, 55, 60, 65, 70 }, "Expected 6")]
-    public void BadThresholds(byte[] thresholds, string reason)
-        => Assert.Contains(reason, FanCurveValidator.Validate(new FanCurve(thresholds, Factory.Speeds), Factory, 5));
-
-    [Theory]
-    [InlineData(new byte[] { 0, 40, 30, 60, 70, 80, 100 }, "must not be lower")]
-    [InlineData(new byte[] { 0, 40, 50, 60, 70, 80, 101 }, "above the factory maximum")]
-    [InlineData(new byte[] { 0, 40, 50, 60, 70, 80, 90 }, "last speed point")]
+    [InlineData(new byte[] { 38, 43, 48, 54, 60 }, "Expected 6")]
+    [InlineData(new byte[] { 38, 43, 48, 54, 60, 101 }, "above 100")]
+    [InlineData(new byte[] { 38, 43, 40, 54, 60, 70 }, "must not be lower")]
+    [InlineData(new byte[] { 30, 43, 48, 54, 60, 70 }, "factory minimum")]
+    [InlineData(new byte[] { 38, 43, 48, 43, 60, 70 }, "must not be lower")]
+    [InlineData(new byte[] { 38, 38, 38, 38, 38, 70 }, "points below")]
+    [InlineData(new byte[] { 38, 43, 48, 54, 60, 69 }, "last point")]
     public void BadSpeeds(byte[] speeds, string reason)
-        => Assert.Contains(reason, FanCurveValidator.Validate(new FanCurve(Factory.Thresholds, speeds), Factory, 5));
-
-    [Fact]
-    public void SpeedBelowFactoryMinimumIsRefused()
-    {
-        var factory = new FanCurve(Factory.Thresholds, [20, 40, 50, 60, 70, 80, 100]);
-        Assert.Contains("below the factory minimum",
-            FanCurveValidator.Validate(new FanCurve(Factory.Thresholds, [10, 40, 50, 60, 70, 80, 100]), factory, 5));
-    }
+        => Assert.Contains(reason, FanCurveValidator.Validate(speeds, Factory, 10));
 }
 
 public class WnodeTests

@@ -31,7 +31,7 @@ public sealed class FileSnapshotStore(string directory) : ISnapshotStore
         var file = FileFor(fan);
         if (!File.Exists(file)) return null;
         var dto = JsonSerializer.Deserialize<Dto>(File.ReadAllText(file), Options);
-        return dto is null ? null : new FanSnapshot(dto.ProfileId, dto.BoardId, dto.Fan, new FanCurve(dto.Thresholds, dto.Speeds), dto.TakenAt);
+        return dto is null ? null : new FanSnapshot(dto.ProfileId, dto.BoardId, dto.Fan, new FanCurve(dto.Thresholds, dto.Speeds, dto.SpeedLast), dto.TakenAt);
     }
 
     public void Save(FanSnapshot s)
@@ -39,7 +39,7 @@ public sealed class FileSnapshotStore(string directory) : ISnapshotStore
         Directory.CreateDirectory(directory);
         var file = FileFor(s.Fan);
         var tmp = file + ".tmp";
-        var dto = new Dto(s.ProfileId, s.BoardId, s.Fan, s.Factory.Thresholds.ToArray(), s.Factory.Speeds.ToArray(), s.TakenAt);
+        var dto = new Dto(s.ProfileId, s.BoardId, s.Fan, s.Factory.Thresholds.ToArray(), s.Factory.Speeds.ToArray(), s.Factory.SpeedLast, s.TakenAt);
         using (var stream = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
         {
             JsonSerializer.Serialize(stream, dto, Options);
@@ -54,5 +54,13 @@ public sealed class FileSnapshotStore(string directory) : ISnapshotStore
         if (File.Exists(file)) File.Delete(file);
     }
 
-    private sealed record Dto(string ProfileId, string BoardId, string Fan, byte[] Thresholds, byte[] Speeds, DateTimeOffset TakenAt);
+    private sealed record Dto(string ProfileId, string BoardId, string Fan, byte[] Thresholds, byte[] Speeds, byte? SpeedLast, DateTimeOffset TakenAt);
+}
+
+public sealed class MemorySnapshotStore : ISnapshotStore
+{
+    public readonly Dictionary<string, FanSnapshot> Items = new();
+    public FanSnapshot? Load(string fan) { lock (Items) return Items.GetValueOrDefault(fan); }
+    public void Save(FanSnapshot snapshot) { lock (Items) Items[snapshot.Fan] = snapshot; }
+    public void Delete(string fan) { lock (Items) Items.Remove(fan); }
 }

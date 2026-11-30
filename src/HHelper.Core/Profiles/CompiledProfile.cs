@@ -9,9 +9,21 @@ public sealed record AllowlistEntry(
     Guid BlockGuid,
     int Instance,
     WmiValueKind Kind,
-    bool CanWriteExperimental,
+    WriteRule? Write,
     string? Spec,
-    string? Note);
+    string? Note)
+{
+    public bool CanWrite => Write is not null;
+}
+
+/// <summary>What a profile allows to be written for one instance; always inside <see cref="SafetyRules.CeilingFor"/>.</summary>
+public sealed record WriteRule(byte? Mask, IReadOnlySet<byte>? Values, int? Min, int? Max)
+{
+    public bool AllowsValue(byte value)
+        => Mask is null && (Values is not null ? Values.Contains(value) : value >= Min && value <= Max);
+
+    public bool AllowsBits(byte changedBits) => Mask is byte m && (changedBits & ~m) == 0;
+}
 
 /// <summary>A validated profile, with the allowlist expanded into a lookup table.</summary>
 public sealed class CompiledProfile
@@ -38,9 +50,36 @@ public sealed class CompiledProfile
 
     public bool HasFeature(string feature) => _byFeature.ContainsKey(feature);
 
+    private AllowlistEntry Single(string id, string feature, string what)
+        => Feature(feature) is { Count: 1 } list
+            ? list[0]
+            : throw new ProfileException($"Profile '{id}': {what} feature {feature} must be exactly one allowlisted instance.");
+
+    private static WriteRule ParseWrite(string id, AllowlistDefinition a)
+    {
+        var w = a.Write!;
+        var kinds = (w.Mask is not null ? 1 : 0) + (w.Values is not null ? 1 : 0) + (w.Min is not null || w.Max is not null ? 1 : 0);
+        if (kinds != 1) throw new ProfileException($"Profile '{id}': feature {a.Feature} write rule needs exactly one of mask, values or min/max.");
+        if (w.Mask is { } mask) return new WriteRule(ProfileLoader.ParseByte(mask), null, null, null);
+        if (w.Values is { } values) return new WriteRule(null, values.Select(ProfileLoader.ParseByte).ToHashSet(), null, null);
+        if (w.Min is not int min || w.Max is not int max || min < 0 || max > 255 || min > max)
+            throw new ProfileException($"Profile '{id}': feature {a.Feature} write range is invalid.");
+        return new WriteRule(null, null, min, max);
+    }
+
+    private static bool WithinCeiling(WriteRule rule, Guid guid, int instance, WmiValueKind kind)
+    {
+        if (kind != WmiValueKind.U8) return false;
+        var c = SafetyRules.CeilingFor(guid, instance);
+        if (c is null) return false;
+        if (rule.Mask is byte m) return c.Mask is byte cm && (m & ~cm) == 0;
+        if (rule.Values is { } v) return c.Values is { } cv && v.All(cv.Contains);
+        return c.Min is int cmin && c.Max is int cmax && rule.Min >= cmin && rule.Max <= cmax;
+    }
+
     public static CompiledProfile From(ModelProfile p)
     {
-        if (p.Schema != 1) throw new ProfileException($"Profile '{p.Id}': unsupported schema {p.Schema}.");
+        if (p.Schema != 2) throw new ProfileException($"Profile '{p.Id}': unsupported schema {p.Schema}.");
         if (string.IsNullOrWhiteSpace(p.Id)) throw new ProfileException("Profile has no id.");
         if (p.Match.BaseBoardProduct.Count == 0) throw new ProfileException($"Profile '{p.Id}': no match rule; a profile must name the boards it was specified for.");
 
@@ -73,14 +112,15 @@ public sealed class CompiledProfile
             if (first < 0 || last < first || last >= block.Count)
                 throw new ProfileException($"Profile '{p.Id}': feature {a.Feature} instance range {first}..{last} is outside block {a.Block} (0..{block.Count - 1}).");
 
+            var rule = a.Write is null ? null : ParseWrite(p.Id, a);
             var list = new List<AllowlistEntry>();
             for (var n = first; n <= last; n++)
             {
                 if (SafetyRules.IsForbiddenInstance(block.Guid, n))
                     throw new ProfileException($"Profile '{p.Id}': feature {a.Feature} includes {a.Block} instance {n}, which must never be accessed.");
-                if (a.WriteExperimental && !SafetyRules.IsWritableCeiling(block.Guid, n))
-                    throw new ProfileException($"Profile '{p.Id}': feature {a.Feature} marks {a.Block} instance {n} writable, which is outside the write ceiling.");
-                var entry = new AllowlistEntry(a.Feature, a.Block, block.Guid, n, block.Kind, a.WriteExperimental, a.Spec, a.Note);
+                if (rule is not null && !WithinCeiling(rule, block.Guid, n, block.Kind))
+                    throw new ProfileException($"Profile '{p.Id}': feature {a.Feature} allows writes to {a.Block} instance {n} beyond the write ceiling.");
+                var entry = new AllowlistEntry(a.Feature, a.Block, block.Guid, n, block.Kind, rule, a.Spec, a.Note);
                 if (!compiled._byInstance.TryAdd((block.Guid, n), entry))
                     throw new ProfileException($"Profile '{p.Id}': {a.Block} instance {n} is listed twice.");
                 list.Add(entry);
@@ -117,11 +157,41 @@ public sealed class CompiledProfile
             {
                 var t = compiled.Feature(def.Thresholds);
                 var s = compiled.Feature(def.Speeds);
-                if (t.Count == 0 || s.Count != t.Count + 1)
-                    throw new ProfileException($"Profile '{p.Id}': fan {fan} needs N thresholds and N+1 speed points.");
-                if (t.Concat(s).Any(e => !e.CanWriteExperimental || e.Kind != WmiValueKind.U8))
-                    throw new ProfileException($"Profile '{p.Id}': fan {fan} curve entries must be experimental-writable u8 instances.");
+                if (t.Count == 0 || s.Count != t.Count)
+                    throw new ProfileException($"Profile '{p.Id}': fan {fan} needs as many writable speed points as thresholds.");
+                if (t.Any(e => e.CanWrite))
+                    throw new ProfileException($"Profile '{p.Id}': fan {fan} thresholds must be read-only.");
+                if (s.Any(e => e.Write is not { Min: not null, Max: not null } || e.Kind != WmiValueKind.U8))
+                    throw new ProfileException($"Profile '{p.Id}': fan {fan} speed points must be u8 with a min/max write rule.");
+                if (def.SpeedLast is { } last && (compiled.Feature(last) is not { Count: 1 } l || l[0].CanWrite))
+                    throw new ProfileException($"Profile '{p.Id}': fan {fan} seventh point must be one read-only instance.");
             }
+        }
+
+        if (p.Performance is { } perf)
+        {
+            var e = compiled.Single(p.Id, perf.Feature, "performance");
+            foreach (var (name, value) in perf.Modes)
+                if (!(e.Write?.AllowsValue(ProfileLoader.ParseByte(value)) ?? false))
+                    throw new ProfileException($"Profile '{p.Id}': performance mode {name} is not an allowed value.");
+        }
+
+        if (p.FanMode is { } fm)
+        {
+            var e = compiled.Single(p.Id, fm.Feature, "fan mode");
+            var bits = (byte)((1 << fm.AdvancedBit) | (1 << fm.AutoClearBit) | (1 << fm.SilentBit));
+            if (!(e.Write?.AllowsBits(bits) ?? false))
+                throw new ProfileException($"Profile '{p.Id}': fan mode bits are outside the write mask.");
+        }
+
+        foreach (var (name, bf) in new[] { ("webcam", p.Webcam), ("forced discharge", p.ForcedDischarge) })
+        {
+            if (bf is null) continue;
+            var e = compiled.Single(p.Id, bf.Feature, name);
+            if (bf.Bit is < 0 or > 7 || !(e.Write?.AllowsBits((byte)(1 << bf.Bit)) ?? false))
+                throw new ProfileException($"Profile '{p.Id}': {name} bit is outside the write mask.");
+            if (bf.SupportedFeature is { } sf && compiled.Single(p.Id, sf, name).CanWrite)
+                throw new ProfileException($"Profile '{p.Id}': {name} support flag must be read-only.");
         }
 
         return compiled;

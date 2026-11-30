@@ -24,14 +24,58 @@ public sealed class ModelProfile
     public int Schema { get; set; }
     public string Id { get; set; } = "";
     public string DisplayName { get; set; } = "";
-    public string? Spec { get; set; }
+    public List<string> Spec { get; set; } = new();
     public ProfileMatch Match { get; set; } = new();
     public Dictionary<string, BlockDefinition> Blocks { get; set; } = new();
     public InstanceRef? InstanceProbe { get; set; }
     public List<AllowlistDefinition> Allowlist { get; set; } = new();
     public EventDefinition? Events { get; set; }
     public FanCurveDefinition? FanCurves { get; set; }
+    public PerformanceDefinition? Performance { get; set; }
+    public FanModeDefinition? FanMode { get; set; }
+    public BitFeatureDefinition? Webcam { get; set; }
+    public BitFeatureDefinition? ForcedDischarge { get; set; }
+    public KeyboardRgbDefinition? KeyboardRgb { get; set; }
+    public CoexistenceDefinition? Coexistence { get; set; }
     public GraphicsDefinition? Graphics { get; set; }
+}
+
+public sealed class PerformanceDefinition
+{
+    public string Feature { get; set; } = "";
+    /// <summary>H-Helper mode name to the exact byte written.</summary>
+    public Dictionary<string, string> Modes { get; set; } = new();
+}
+
+public sealed class FanModeDefinition
+{
+    public string Feature { get; set; } = "";
+    public int AdvancedBit { get; set; }
+    public int AutoClearBit { get; set; }
+    public int SilentBit { get; set; }
+}
+
+public sealed class BitFeatureDefinition
+{
+    public string Feature { get; set; } = "";
+    public int Bit { get; set; }
+    public string? SupportedFeature { get; set; }
+    public int SupportedBit { get; set; }
+}
+
+public sealed class KeyboardRgbDefinition
+{
+    public string VendorId { get; set; } = "";
+    public string ProductId { get; set; } = "";
+    public int ReportLength { get; set; } = 64;
+}
+
+public sealed class CoexistenceDefinition
+{
+    /// <summary>Processes that re-apply performance, fan and battery settings.</summary>
+    public List<string> Control { get; set; } = new();
+    /// <summary>Processes that drive the keyboard lighting.</summary>
+    public List<string> Lighting { get; set; } = new();
 }
 
 public sealed class ProfileMatch
@@ -60,7 +104,18 @@ public sealed class AllowlistDefinition
     public int[]? Range { get; set; }
     public string? Spec { get; set; }
     public string? Note { get; set; }
-    public bool WriteExperimental { get; set; }
+    public WriteDefinition? Write { get; set; }
+}
+
+/// <summary>How an instance may be written: exactly one of mask, values or min/max.</summary>
+public sealed class WriteDefinition
+{
+    /// <summary>Only these bits may change (read-modify-write).</summary>
+    public string? Mask { get; set; }
+    /// <summary>The whole byte, and only one of these values.</summary>
+    public List<string>? Values { get; set; }
+    public int? Min { get; set; }
+    public int? Max { get; set; }
 }
 
 public sealed class EventDefinition
@@ -77,9 +132,8 @@ public sealed class EventGroupDefinition
 
 public sealed class FanCurveDefinition
 {
-    public bool WriteEnabled { get; set; }
-    public string? WriteBlockedReason { get; set; }
-    public int ThresholdMarginC { get; set; } = 5;
+    /// <summary>How far below the factory point a user point may go (spec part 2, 2.3).</summary>
+    public int SpeedMarginBelowFactory { get; set; } = 10;
     public Dictionary<string, FanDefinition> Fans { get; set; } = new();
 }
 
@@ -88,6 +142,7 @@ public sealed class FanDefinition
     public string Label { get; set; } = "";
     public string Thresholds { get; set; } = "";
     public string Speeds { get; set; } = "";
+    public string? SpeedLast { get; set; }
 }
 
 public sealed class GraphicsDefinition

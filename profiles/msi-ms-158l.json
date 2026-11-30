@@ -1,8 +1,8 @@
 {
-  "schema": 1,
+  "schema": 2,
   "id": "msi-ms-158l",
   "displayName": "MSI Alpha 15 B5EEK",
-  "spec": "docs/specs/ms-158l-stage-b.md",
+  "spec": [ "docs/specs/ms-158l-stage-b.md", "docs/specs/ms-158l-stage-b-part2.md" ],
   "match": {
     "baseBoardProduct": [ "MS-158L" ]
   },
@@ -19,35 +19,46 @@
   },
   "instanceProbe": { "block": "MSI_CPU", "instance": 1 },
   "allowlist": [
-    { "feature": "power.flags",            "block": "MSI_Power",          "instance": 0,          "spec": "3.1",  "note": "whole byte of flags; only bit 0 (AC) is shown" },
+    { "feature": "power.flags",            "block": "MSI_Power",          "instance": 0,       "spec": "1/3.1",  "note": "whole byte of flags; only bit 0 (AC) is shown" },
 
-    { "feature": "battery.main",           "block": "MSI_Master_Battery", "range": [ 0, 11 ],     "spec": "3.2",  "note": "raw, units unconfirmed (Q5)" },
-    { "feature": "battery.main.extra",     "block": "MSI_Master_Battery", "range": [ 13, 15 ],    "spec": "3.2",  "note": "unknown meaning, diagnostics only" },
-    { "feature": "keys.winFnSwapCandidate","block": "MSI_Master_Battery", "instance": 12,         "spec": "3.9",  "note": "possible Win/Fn swap (Q8); kept out of the battery UI" },
-    { "feature": "battery.second",         "block": "MSI_Slave_Battery",  "range": [ 0, 13 ],     "spec": "3.3",  "note": "hidden unless present (Q9)" },
+    { "feature": "battery.main",           "block": "MSI_Master_Battery", "range": [ 0, 11 ],  "spec": "1/3.2",  "note": "raw, units unconfirmed (Q5)" },
+    { "feature": "battery.main.extra",     "block": "MSI_Master_Battery", "range": [ 13, 15 ], "spec": "1/3.2",  "note": "unknown meaning, diagnostics only" },
+    { "feature": "battery.second",         "block": "MSI_Slave_Battery",  "range": [ 0, 13 ],  "spec": "1/3.3",  "note": "hidden unless present (Q9)" },
+    { "feature": "battery.forceDischarge", "block": "MSI_AP",             "instance": 0,       "spec": "2/4.3",  "note": "bit 0 = forced discharge on AC; calibration and check B1/B2 only",
+      "write": { "mask": "0x01" } },
 
-    { "feature": "cpu.temperature",        "block": "MSI_CPU",            "instance": 1,          "spec": "3.4" },
-    { "feature": "cpu.fanSpeed",           "block": "MSI_CPU",            "instance": 2,          "spec": "3.4",  "note": "percent of a fan-table scale [H]" },
-    { "feature": "cpu.curve.threshold",    "block": "MSI_CPU",            "range": [ 5, 10 ],     "spec": "3.6",  "writeExperimental": true },
-    { "feature": "cpu.curve.speed",        "block": "MSI_CPU",            "range": [ 11, 17 ],    "spec": "3.6",  "writeExperimental": true },
+    { "feature": "cpu.temperature",        "block": "MSI_CPU",            "instance": 1,       "spec": "1/3.4" },
+    { "feature": "cpu.fanSpeed",           "block": "MSI_CPU",            "instance": 2,       "spec": "1/3.4",  "note": "fan duty, percent [I]" },
+    { "feature": "cpu.curve.threshold",    "block": "MSI_CPU",            "range": [ 5, 10 ],  "spec": "2/2.3",  "note": "read-only: MSI does not write thresholds" },
+    { "feature": "cpu.curve.speed",        "block": "MSI_CPU",            "range": [ 11, 16 ], "spec": "2/2.3",  "write": { "min": 0, "max": 100 } },
+    { "feature": "cpu.curve.speedLast",    "block": "MSI_CPU",            "instance": 17,      "spec": "2/2.3",  "note": "seventh point, read for display, never written" },
 
-    { "feature": "gpu.temperature",        "block": "MSI_VGA",            "instance": 1,          "spec": "3.5",  "note": "label as GPU/system temperature" },
-    { "feature": "gpu.fanSpeed",           "block": "MSI_VGA",            "instance": 2,          "spec": "3.5" },
-    { "feature": "gpu.curve.threshold",    "block": "MSI_VGA",            "range": [ 5, 10 ],     "spec": "3.6",  "writeExperimental": true },
-    { "feature": "gpu.curve.speed",        "block": "MSI_VGA",            "range": [ 11, 17 ],    "spec": "3.6",  "writeExperimental": true },
+    { "feature": "gpu.temperature",        "block": "MSI_VGA",            "instance": 1,       "spec": "1/3.5",  "note": "label as GPU/system temperature" },
+    { "feature": "gpu.fanSpeed",           "block": "MSI_VGA",            "instance": 2,       "spec": "1/3.5" },
+    { "feature": "gpu.curve.threshold",    "block": "MSI_VGA",            "range": [ 5, 10 ],  "spec": "2/2.3",  "note": "read-only" },
+    { "feature": "gpu.curve.speed",        "block": "MSI_VGA",            "range": [ 11, 16 ], "spec": "2/2.3",  "write": { "min": 0, "max": 100 } },
+    { "feature": "gpu.curve.speedLast",    "block": "MSI_VGA",            "instance": 17,      "spec": "2/2.3",  "note": "seventh point, read for display, never written" },
 
-    { "feature": "fan.cpu.tach.high",      "block": "MSI_AP",             "instance": 7,          "spec": "3.7" },
-    { "feature": "fan.cpu.tach.low",       "block": "MSI_AP",             "instance": 6,          "spec": "3.7" },
-    { "feature": "fan.gpu.tach.high",      "block": "MSI_AP",             "instance": 5,          "spec": "3.7" },
-    { "feature": "fan.gpu.tach.low",       "block": "MSI_AP",             "instance": 4,          "spec": "3.7" },
+    { "feature": "fan.cpu.tach.high",      "block": "MSI_AP",             "instance": 7,       "spec": "1/3.7" },
+    { "feature": "fan.cpu.tach.low",       "block": "MSI_AP",             "instance": 6,       "spec": "1/3.7" },
+    { "feature": "fan.gpu.tach.high",      "block": "MSI_AP",             "instance": 5,       "spec": "1/3.7" },
+    { "feature": "fan.gpu.tach.low",       "block": "MSI_AP",             "instance": 4,       "spec": "1/3.7" },
 
-    { "feature": "mode.a",                 "block": "MSI_System",         "instance": 0,          "spec": "3.9" },
-    { "feature": "mode.b",                 "block": "MSI_System",         "instance": 1,          "spec": "3.9" },
-    { "feature": "display.brightness",     "block": "MSI_System",         "instance": 4,          "spec": "3.10" },
-    { "feature": "display.brightnessStored","block": "MSI_System",        "range": [ 5, 6 ],      "spec": "3.10", "note": "possibly DC/AC stored levels [H]" },
-    { "feature": "device.flags",           "block": "MSI_Device",         "instance": 0,          "spec": "3.9",  "note": "whole byte of flags; read-only forever" },
+    { "feature": "mode.a",                 "block": "MSI_System",         "instance": 0,       "spec": "1/3.9" },
+    { "feature": "mode.b",                 "block": "MSI_System",         "instance": 1,       "spec": "1/3.9" },
+    { "feature": "display.brightness",     "block": "MSI_System",         "instance": 4,       "spec": "1/3.10" },
+    { "feature": "display.brightnessStored","block": "MSI_System",        "range": [ 5, 6 ],   "spec": "1/3.10", "note": "possibly DC/AC stored levels [H]" },
+    { "feature": "perf.mode",              "block": "MSI_System",         "instance": 7,       "spec": "2/2.1",
+      "write": { "values": [ "0xC0", "0xC1", "0xC2", "0xC4" ] } },
+    { "feature": "keyboard.backlight",     "block": "MSI_System",         "instance": 8,       "spec": "2/1",    "note": "read-only" },
+    { "feature": "fan.mode",               "block": "MSI_System",         "instance": 9,       "spec": "2/2.2",
+      "write": { "mask": "0xD0" } },
 
-    { "feature": "ec.info",                "block": "MSI_Software",       "range": [ 6, 33 ],     "spec": "3.11" }
+    { "feature": "device.flags",           "block": "MSI_Device",         "instance": 0,       "spec": "2/2.4",  "note": "only bit 1 (webcam) may change; bit 6 is GPU-related",
+      "write": { "mask": "0x02" } },
+    { "feature": "device.caps",            "block": "MSI_Device",         "instance": 1,       "spec": "2/2.4",  "note": "bit 1 = webcam supported; read-only" },
+
+    { "feature": "ec.info",                "block": "MSI_Software",       "range": [ 6, 33 ],  "spec": "1/3.11" }
   ],
   "events": {
     "guid": "5B3CC38A-40D9-7245-8AE6-1145B751BE3F",
@@ -57,14 +68,41 @@
       "brightness":    { "codes": [ "0x62", "0x63" ],                         "refresh": [ "display.brightness" ] }
     }
   },
+  "performance": {
+    "feature": "perf.mode",
+    "modes": { "balanced": "0xC0", "quiet": "0xC1", "eco": "0xC2", "turbo": "0xC4" }
+  },
+  "fanMode": {
+    "feature": "fan.mode",
+    "advancedBit": 7,
+    "autoClearBit": 6,
+    "silentBit": 4
+  },
   "fanCurves": {
-    "writeEnabled": false,
-    "writeBlockedReason": "Spec 3.6: fan curve writes stay disabled until open questions Q1 (table layout) and Q3 (does the table take effect) are answered by live reads on this model.",
-    "thresholdMarginC": 5,
+    "speedMarginBelowFactory": 10,
     "fans": {
-      "cpu": { "label": "CPU fan",            "thresholds": "cpu.curve.threshold", "speeds": "cpu.curve.speed" },
-      "gpu": { "label": "GPU / system fan",   "thresholds": "gpu.curve.threshold", "speeds": "gpu.curve.speed" }
+      "cpu": { "label": "CPU fan",          "thresholds": "cpu.curve.threshold", "speeds": "cpu.curve.speed", "speedLast": "cpu.curve.speedLast" },
+      "gpu": { "label": "GPU / system fan", "thresholds": "gpu.curve.threshold", "speeds": "gpu.curve.speed", "speedLast": "gpu.curve.speedLast" }
     }
+  },
+  "webcam": {
+    "feature": "device.flags",
+    "bit": 1,
+    "supportedFeature": "device.caps",
+    "supportedBit": 1
+  },
+  "forcedDischarge": {
+    "feature": "battery.forceDischarge",
+    "bit": 0
+  },
+  "keyboardRgb": {
+    "vendorId": "0x1462",
+    "productId": "0x1562",
+    "reportLength": 64
+  },
+  "coexistence": {
+    "control": [ "MSIAPService", "MSI.CentralServer" ],
+    "lighting": [ "LEDKeeper2" ]
   },
   "graphics": {
     "uefiVariable": "AMD_PBS_SETUP",
