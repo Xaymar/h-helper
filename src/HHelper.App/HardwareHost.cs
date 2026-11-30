@@ -120,21 +120,19 @@ internal sealed class HardwareHost : IDisposable
             Calibration.Log += m => Message?.Invoke(m);
         }
 
-        if (!interactive && !bootCheck) return; // read-only report: no writes beyond Start's own recovery
+        if (!interactive && !bootCheck)
+        {
+            // Read-only report: no hardware writes beyond Start's own recovery. R1 only sends the two queries.
+            StartLighting(profile, broker);
+            return;
+        }
 
         // Part 2, 4.6: restore an interrupted calibration, otherwise check B1 (clears a leftover flag).
         try { Calibration?.Recover(); }
         catch (Exception e) { Message?.Invoke($"Calibration recovery failed: {e.Message}"); }
         if (!interactive) return;
 
-        if (profile.Source.KeyboardRgb is not null)
-        {
-            Lighting = new KeyboardLighting(profile, new WindowsHidLocator(), new FileLightingStateStore(FileLightingStateStore.DefaultPath),
-                _checks, new SystemProcessProbe(), () => broker.ExperimentalEnabled, SystemClock.Instance);
-            Lighting.Log += m => Message?.Invoke(m);
-            try { Lighting.Start(); }
-            catch (Exception e) { Message?.Invoke($"Keyboard lighting is not available: {e.Message}"); }
-        }
+        StartLighting(profile, broker);
 
         _calibrationTimer = new System.Threading.Timer(_ => Calibration?.Tick(), null, CalibrationTick, CalibrationTick);
         SystemEvents.PowerModeChanged += OnPowerModeChanged;
@@ -143,6 +141,19 @@ internal sealed class HardwareHost : IDisposable
 
         _thread = new Thread(PollLoop) { IsBackground = true, Name = "H-Helper telemetry" };
         _thread.Start();
+    }
+
+    private void StartLighting(CompiledProfile profile, MsiBroker broker)
+    {
+        if (profile.Source.KeyboardRgb is null) return;
+        Lighting = new KeyboardLighting(profile, new WindowsHidLocator(), new FileLightingStateStore(FileLightingStateStore.DefaultPath),
+            _checks, new SystemProcessProbe(), () => broker.ExperimentalEnabled, SystemClock.Instance);
+        Lighting.Log += m => Message?.Invoke(m);
+        try
+        {
+            if (!Lighting.Start()) Message?.Invoke("Keyboard lighting controller not found.");
+        }
+        catch (Exception e) { Message?.Invoke($"Keyboard lighting is not available: {e.Message}"); }
     }
 
     private void OnPowerModeChanged(object? sender, PowerModeChangedEventArgs e)
