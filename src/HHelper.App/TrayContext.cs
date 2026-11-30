@@ -16,6 +16,11 @@ internal sealed class TrayContext : ApplicationContext
 
         var menu = new ContextMenuStrip();
         menu.Items.Add("Open H-Helper", null, (_, _) => ShowForm());
+        menu.Items.Add("Toggle touchpad", null, (_, _) =>
+        {
+            try { Touchpad.Toggle(); }
+            catch (Exception e) { _tray!.ShowBalloonTip(3000, "H-Helper", e.Message, ToolTipIcon.Warning); }
+        });
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("Exit", null, (_, _) => ExitThread());
 

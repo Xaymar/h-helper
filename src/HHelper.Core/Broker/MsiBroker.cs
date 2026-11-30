@@ -1,68 +1,75 @@
 using System.Buffers.Binary;
 using System.Text;
+using HHelper.Core.Platform;
 using HHelper.Core.Profiles;
 using HHelper.Core.Settings;
 using HHelper.Core.Wmi;
 
 namespace HHelper.Core.Broker;
 
+/// <summary>Everything the broker needs besides the WMI transport. Defaults suit tests and read-only use.</summary>
+public sealed class BrokerServices
+{
+    public IWmiEventSource? Events { get; init; }
+    public Func<AppSettings> Settings { get; init; } = () => new AppSettings();
+    public ISnapshotStore Snapshots { get; init; } = new MemorySnapshotStore();
+    public ICheckStore Checks { get; init; } = new MemoryCheckStore();
+    public IProcessProbe Processes { get; init; } = new NoProcesses();
+    public IClock Clock { get; init; } = SystemClock.Instance;
+    public Func<byte[]?> ReadGraphicsVariable { get; init; } = () => null;
+
+    private sealed class NoProcesses : IProcessProbe
+    {
+        public IReadOnlyList<string> Running(IEnumerable<string> names) => [];
+    }
+}
+
 /// <summary>
-/// The privileged component (spec 1.3 and 5.1). It holds the allowlist and is the only code that
-/// touches the WMI transport. The UI may only use the typed requests below; there is deliberately
-/// no "read or write any instance" method.
+/// The privileged component (part 1 sections 1.3 and 5.1, part 2 section 10). It holds the allowlist
+/// and is the only code that touches the WMI transport. The UI may only use the typed requests;
+/// there is deliberately no "read or write any instance" method.
 /// </summary>
-public sealed class MsiBroker : IDisposable
+public sealed partial class MsiBroker : IDisposable
 {
     private readonly object _gate = new();
     private readonly CompiledProfile _profile;
     private readonly IWmiBlockTransport _transport;
-    private readonly IWmiEventSource? _events;
-    private readonly Func<AppSettings> _settings;
-    private readonly ISnapshotStore _snapshots;
-    private readonly Func<byte[]?> _readGraphicsVariable;
+    private readonly BrokerServices _services;
     private string? _ecFirmware;
     private string _graphicsMode = "unknown";
     private bool _started;
 
-    public MsiBroker(
-        CompiledProfile profile,
-        string boardId,
-        IWmiBlockTransport transport,
-        IWmiEventSource? events,
-        Func<AppSettings> settings,
-        ISnapshotStore snapshots,
-        Func<byte[]?>? readGraphicsVariable = null)
+    public MsiBroker(CompiledProfile profile, string boardId, IWmiBlockTransport transport, BrokerServices? services = null)
     {
         _profile = profile;
         BoardId = boardId;
         _transport = transport;
-        _events = events;
-        _settings = settings;
-        _snapshots = snapshots;
-        _readGraphicsVariable = readGraphicsVariable ?? (() => null);
+        _services = services ?? new BrokerServices();
     }
 
     public string BoardId { get; }
     public CompiledProfile Profile => _profile;
+    public string? EcFirmware => _ecFirmware;
+    internal IClock Clock => _services.Clock;
 
-    /// <summary>Raised on the WMI notification thread for every MSI event (spec 3.8).</summary>
+    /// <summary>Raised on the WMI notification thread for every MSI event (part 1, 3.8).</summary>
     public event Action<MsiEvent>? EventReceived;
 
-    /// <summary>Messages about restores and refused or failed writes, for the UI log.</summary>
+    /// <summary>Messages about restores, refused or failed writes and checks, for the UI log.</summary>
     public event Action<string>? Log;
+
+    internal void Write(string message) => Log?.Invoke(message);
 
     public IReadOnlyCollection<string> Fans => (IReadOnlyCollection<string>?)_profile.Source.FanCurves?.Fans.Keys ?? [];
 
-    public bool FanCurveWritesEnabledByProfile => _profile.Source.FanCurves?.WriteEnabled == true;
+    public bool ExperimentalEnabled => _services.Settings().ExperimentalEnabledFor(BoardId);
 
-    public string? FanCurveWriteBlockedReason => _profile.Source.FanCurves?.WriteBlockedReason;
+    internal AppSettings Settings => _services.Settings();
 
-    public bool ExperimentalEnabled => _settings().ExperimentalEnabledFor(BoardId);
-
-    /// <summary>Spec 5.1 "on start": model gate, open blocks, read EC info, crash recovery.</summary>
+    /// <summary>On start: model gate, open blocks, read EC info, automatic read-only checks, crash recovery.</summary>
     public void Start()
     {
-        // Model gate (spec 2, rule 10).
+        // Model gate (part 1, rule 10).
         if (!_profile.Source.Match.BaseBoardProduct.Any(b => string.Equals(b, BoardId, StringComparison.OrdinalIgnoreCase)))
             throw new InvalidOperationException($"Unsupported model: board '{BoardId}' is not covered by profile '{_profile.Id}'.");
 
@@ -75,26 +82,27 @@ public sealed class MsiBroker : IDisposable
         }
 
         _ecFirmware = ReadEcInfo();
-        _graphicsMode = DecodeGraphics(_readGraphicsVariable(), _profile.Source.Graphics);
+        _graphicsMode = DecodeGraphics(_services.ReadGraphicsVariable(), _profile.Source.Graphics);
 
-        if (_events is not null && _profile.EventGuid is Guid eventGuid)
-            _events.Subscribe(eventGuid, OnEventPayload);
+        if (_services.Events is not null && _profile.EventGuid is Guid eventGuid)
+            _services.Events.Subscribe(eventGuid, OnEventPayload);
 
-        // Crash recovery (spec 3.6 and 5.4): a snapshot on disk means a custom curve may still be active.
-        if (!_settings().KeepFanCurveOnExit)
-            foreach (var fan in Fans)
-                if (_snapshots.Load(fan) is not null)
-                    RestoreFactory(fan);
+        // Crash recovery (part 2, 2.3): a fan snapshot on disk means a custom curve may still be active.
+        if (!Settings.KeepFanCurveOnExit && Fans.Any(f => _services.Snapshots.Load(f) is not null))
+            TryRun("restore the factory fan curve", RestoreFactoryFans);
+
+        RunCheck(CheckIds.P1);
+        RunCheck(CheckIds.F1);
     }
 
-    // ---- Requests (spec 5.1) ------------------------------------------------------------
+    // ---- Read requests ------------------------------------------------------------------
 
-    /// <summary>Spec 5.2. Call from one poll thread only.</summary>
+    /// <summary>Part 1, 5.2. Call from one poll thread only.</summary>
     public Telemetry GetTelemetry()
     {
         var power = TryRead("power.flags");
         return new Telemetry(
-            DateTimeOffset.Now,
+            _services.Clock.Now,
             TryRead("cpu.temperature"),
             TryRead("gpu.temperature"),
             TryRead("cpu.fanSpeed"),
@@ -104,7 +112,7 @@ public sealed class MsiBroker : IDisposable
             power is int p ? (p & 0x01) != 0 : null);
     }
 
-    /// <summary>Raw battery instances for diagnostics (spec 3.2, 3.3). Units are unconfirmed (Q5).</summary>
+    /// <summary>Raw battery instances for diagnostics (part 1, 3.2 and 3.3). Units are unconfirmed.</summary>
     public (IReadOnlyList<RawValue> Main, IReadOnlyList<RawValue> Second) GetBatteryExtras()
     {
         var main = ReadRaw("battery.main").Concat(ReadRaw("battery.main.extra")).ToList();
@@ -118,122 +126,62 @@ public sealed class MsiBroker : IDisposable
         TryRead("mode.a"),
         TryRead("mode.b"),
         TryRead("device.flags"),
+        TryRead("device.caps"),
         TryRead("display.brightness"),
-        TryRead("keys.winFnSwapCandidate"),
+        TryRead("keyboard.backlight"),
+        TryRead("perf.mode"),
+        TryRead("fan.mode"),
+        TryRead("battery.forceDischarge"),
         _graphicsMode,
         _transport.InstanceBase);
 
     public FanCurve GetFanCurve(string fan)
     {
         var def = FanDef(fan);
+        byte? last = def.SpeedLast is { } l ? (byte)ReadInstance(_profile.Feature(l)[0]) : null;
         return new FanCurve(
             _profile.Feature(def.Thresholds).Select(e => (byte)ReadInstance(e)).ToArray(),
-            _profile.Feature(def.Speeds).Select(e => (byte)ReadInstance(e)).ToArray());
+            _profile.Feature(def.Speeds).Select(e => (byte)ReadInstance(e)).ToArray(),
+            last);
     }
 
-    /// <summary>Spec 5.4. Refuses unless the profile and the experimental switch both allow it.</summary>
-    public void SetFanCurve(string fan, FanCurve curve)
-    {
-        if (!FanCurveWritesEnabledByProfile)
-            throw new WriteRefusedException(FanCurveWriteBlockedReason ?? "Fan curve writes are disabled for this model.");
-        if (!ExperimentalEnabled)
-            throw new WriteRefusedException("Experimental controls are off. Turn them on in Settings by typing this laptop's board ID.");
+    public bool HasFanSnapshot(string fan) => _services.Snapshots.Load(fan) is not null;
 
-        var def = FanDef(fan);
-        var thresholdEntries = _profile.Feature(def.Thresholds);
-        var speedEntries = _profile.Feature(def.Speeds);
-
-        var snapshot = _snapshots.Load(fan);
-        if (snapshot is null)
-        {
-            snapshot = new FanSnapshot(_profile.Id, BoardId, fan, GetFanCurve(fan), DateTimeOffset.Now);
-            _snapshots.Save(snapshot);
-        }
-
-        var reason = FanCurveValidator.Validate(curve, snapshot.Factory, _profile.Source.FanCurves!.ThresholdMarginC);
-        if (reason is not null) throw new WriteRefusedException(reason);
-
-        try
-        {
-            for (var i = 0; i < speedEntries.Count; i++) WriteInstance(speedEntries[i], curve.Speeds[i], restoring: false);
-            for (var i = 0; i < thresholdEntries.Count; i++) WriteInstance(thresholdEntries[i], curve.Thresholds[i], restoring: false);
-            Log?.Invoke($"Applied {fan} curve {curve}.");
-        }
-        catch (Exception e)
-        {
-            Log?.Invoke($"Writing the {fan} curve failed ({e.Message}); restoring factory values.");
-            RestoreFactory(fan);
-            throw;
-        }
-    }
-
-    /// <summary>
-    /// Writes a fan's factory snapshot back and deletes it if every value verifies. Restoring is
-    /// always allowed, even with experimental controls off, because it only returns to factory state.
-    /// </summary>
-    /// <returns>True if a snapshot existed and was fully restored.</returns>
-    public bool RestoreFactory(string fan)
-    {
-        var snapshot = _snapshots.Load(fan);
-        if (snapshot is null) return false;
-        if (!string.Equals(snapshot.BoardId, BoardId, StringComparison.OrdinalIgnoreCase) || snapshot.ProfileId != _profile.Id)
-        {
-            Log?.Invoke($"Ignoring the {fan} snapshot: it was taken on {snapshot.BoardId}/{snapshot.ProfileId}.");
-            return false;
-        }
-
-        var def = FanDef(fan);
-        var speeds = _profile.Feature(def.Speeds);
-        var thresholds = _profile.Feature(def.Thresholds);
-        var ok = true;
-        for (var i = 0; i < speeds.Count; i++) ok &= TryRestore(speeds[i], snapshot.Factory.Speeds[i]);
-        for (var i = 0; i < thresholds.Count; i++) ok &= TryRestore(thresholds[i], snapshot.Factory.Thresholds[i]);
-
-        if (ok)
-        {
-            _snapshots.Delete(fan);
-            Log?.Invoke($"Restored factory {fan} curve {snapshot.Factory}.");
-        }
-        else
-        {
-            Log?.Invoke($"Restoring the factory {fan} curve did not verify; the snapshot is kept for another try.");
-        }
-        return ok;
-    }
-
-    /// <summary>Restores every fan that has a snapshot (spec 3.6), unless the user chose to keep the curve.</summary>
+    /// <summary>Restores the factory fan state on exit (part 1 3.6, part 2 2.3) unless the user keeps the curve.</summary>
     public void OnExit()
     {
-        if (!_started || _settings().KeepFanCurveOnExit) return;
-        foreach (var fan in Fans) RestoreFactory(fan);
+        if (!_started || Settings.KeepFanCurveOnExit) return;
+        if (Fans.Any(f => _services.Snapshots.Load(f) is not null))
+            TryRun("restore the factory fan curve", RestoreFactoryFans);
     }
-
-    public bool HasSnapshot(string fan) => _snapshots.Load(fan) is not null;
 
     public void Dispose()
     {
-        _events?.Dispose();
+        _services.Events?.Dispose();
         lock (_gate) _transport.Dispose();
     }
 
-    // ---- Internals ----------------------------------------------------------------------
+    // ---- Internals: allowlisted reads and writes ----------------------------------------
 
-    private FanDefinition FanDef(string fan)
+    internal FanDefinition FanDef(string fan)
         => _profile.Source.FanCurves?.Fans.GetValueOrDefault(fan)
            ?? throw new ArgumentException($"Unknown fan '{fan}'.", nameof(fan));
 
-    private bool TryRestore(AllowlistEntry entry, byte value)
-    {
-        try { WriteInstance(entry, value, restoring: true); return true; }
-        catch (Exception e) { Log?.Invoke($"Restore of {entry.BlockName} {entry.Instance} failed: {e.Message}"); return false; }
-    }
+    internal AllowlistEntry One(string feature)
+        => _profile.Feature(feature) is { Count: 1 } list ? list[0] : throw new InvalidOperationException($"Feature {feature} is not available on this model.");
 
-    private int? TryRead(string feature)
+    internal int? TryRead(string feature)
     {
         var entries = _profile.Feature(feature);
         if (entries.Count != 1) return null;
         try { return ReadInstance(entries[0]); }
         catch (WmiException) { return null; }
+    }
+
+    private void TryRun(string what, Action action)
+    {
+        try { action(); }
+        catch (Exception e) { Write($"Could not {what}: {e.Message}"); }
     }
 
     private IReadOnlyList<RawValue> ReadRaw(string feature)
@@ -244,7 +192,7 @@ public sealed class MsiBroker : IDisposable
             return new RawValue(e.Feature, e.BlockName, e.Instance, v, e.Spec, e.Note);
         }).ToList();
 
-    /// <summary>Spec 5.2 read_pair: high byte first, read twice, accept only matching reads.</summary>
+    /// <summary>Part 1, 5.2 read_pair: high byte first, read twice, accept only matching reads.</summary>
     private TachReading ReadPair(string highFeature, string lowFeature)
     {
         var high = _profile.Feature(highFeature);
@@ -271,7 +219,7 @@ public sealed class MsiBroker : IDisposable
         catch (WmiException) { return null; }
     }
 
-    /// <summary>Spec 3.11: printable ASCII or zero is shown as text, anything else as hex.</summary>
+    /// <summary>Part 1, 3.11: printable ASCII or zero is shown as text, anything else as hex.</summary>
     public static string DecodeEcInfo(ReadOnlySpan<byte> bytes)
     {
         var printable = true;
@@ -285,7 +233,7 @@ public sealed class MsiBroker : IDisposable
         return Convert.ToHexString(bytes);
     }
 
-    /// <summary>Spec 4.2: read-only decode of the AMD setup variable.</summary>
+    /// <summary>Part 1, 4.2: read-only decode of the AMD setup variable.</summary>
     public static string DecodeGraphics(byte[]? data, GraphicsDefinition? def)
     {
         if (def is null) return "not described for this model";
@@ -299,15 +247,15 @@ public sealed class MsiBroker : IDisposable
 
     private void OnEventPayload(byte[] payload)
     {
-        // Spec 3.8 and 5.3: byte 0 is the code, byte 1 the argument. The payload is never fetched any other way.
+        // Part 1, 3.8 and 5.3: byte 0 is the code, byte 1 the argument. The payload is never fetched any other way.
         var code = payload.Length > 0 ? payload[0] : (byte)0;
         var arg = payload.Length > 1 ? payload[1] : (byte)0;
         var group = _profile.EventGroupByCode.GetValueOrDefault(code);
-        EventReceived?.Invoke(new MsiEvent(DateTimeOffset.Now, code, arg, group));
+        EventReceived?.Invoke(new MsiEvent(_services.Clock.Now, code, arg, group));
     }
 
-    /// <summary>Spec 5.1 read_instance.</summary>
-    private int ReadInstance(AllowlistEntry requested)
+    /// <summary>Part 1, 5.1 read_instance.</summary>
+    internal int ReadInstance(AllowlistEntry requested)
     {
         var entry = _profile.Find(requested.BlockGuid, requested.Instance);
         if (entry is null || SafetyRules.IsForbiddenInstance(requested.BlockGuid, requested.Instance))
@@ -322,31 +270,80 @@ public sealed class MsiBroker : IDisposable
         return Decode(entry.Kind, data);
     }
 
-    /// <summary>Spec 5.1 write_instance with verify (spec 2, rule 7).</summary>
-    private void WriteInstance(AllowlistEntry requested, byte value, bool restoring)
+    /// <summary>
+    /// Whole-byte write of an allowed value, then read back (part 1, rule 7). Callers check the
+    /// feature gate first; this enforces only the allowlist and the code-level ceiling.
+    /// </summary>
+    internal void WriteValue(AllowlistEntry requested, byte value)
+    {
+        var entry = WritableEntry(requested);
+        if (!(entry.Write!.AllowsValue(value) && SafetyRules.AllowsValue(entry.BlockGuid, entry.Instance, value)))
+            throw new WriteRefusedException($"Refused write of 0x{value:X2} to {entry.BlockName} instance {entry.Instance}: value not allowed.");
+        RawSet(entry, value);
+        var readBack = ReadInstance(entry);
+        if (readBack != value)
+            throw new WriteVerifyFailedException($"{entry.BlockName} instance {entry.Instance}: wrote 0x{value:X2}, read back 0x{readBack:X2}.");
+    }
+
+    /// <summary>
+    /// Read-modify-write of single bits, then read back. Every bit outside <paramref name="set"/> and
+    /// <paramref name="clear"/> must come back unchanged; if not, the pre-read byte is written back.
+    /// </summary>
+    /// <returns>(before, after) byte values.</returns>
+    internal (byte Before, byte After) WriteBits(AllowlistEntry requested, byte set, byte clear)
+    {
+        var entry = WritableEntry(requested);
+        var changed = (byte)(set | clear);
+        if ((set & clear) != 0 || !(entry.Write!.AllowsBits(changed) && SafetyRules.AllowsBits(entry.BlockGuid, entry.Instance, changed)))
+            throw new WriteRefusedException($"Refused bit write to {entry.BlockName} instance {entry.Instance}: bits 0x{changed:X2} not allowed.");
+
+        var before = (byte)ReadInstance(entry);
+        var target = (byte)((before & ~clear) | set);
+        if (target == before) return (before, before);
+        RawSet(entry, target);
+        var after = (byte)ReadInstance(entry);
+        if (after != target)
+        {
+            if ((after & ~changed) != (before & ~changed))
+            {
+                // Other bits moved: put the whole pre-read byte back (part 2, 2.4).
+                try { RawSet(entry, before); } catch (Exception) { /* reported below */ }
+            }
+            throw new WriteVerifyFailedException($"{entry.BlockName} instance {entry.Instance}: wanted 0x{target:X2}, read back 0x{after:X2} (was 0x{before:X2}).");
+        }
+        return (before, after);
+    }
+
+    /// <summary>Writes a byte that differs from <paramref name="stored"/> only in allowed bits (forced-discharge rule, part 2 4.3).</summary>
+    internal void WriteFromStored(AllowlistEntry requested, byte stored, byte target)
+    {
+        var entry = WritableEntry(requested);
+        var changed = (byte)(stored ^ target);
+        if (!(entry.Write!.AllowsBits(changed) && SafetyRules.AllowsBits(entry.BlockGuid, entry.Instance, changed)) || entry.Write.Mask is null)
+            throw new WriteRefusedException($"Refused write to {entry.BlockName} instance {entry.Instance}: bits 0x{changed:X2} not allowed.");
+        RawSet(entry, target);
+    }
+
+    private AllowlistEntry WritableEntry(AllowlistEntry requested)
     {
         var entry = _profile.Find(requested.BlockGuid, requested.Instance);
-        if (entry is null || !entry.CanWriteExperimental
-            || SafetyRules.IsForbiddenInstance(entry.BlockGuid, entry.Instance)
-            || !SafetyRules.IsWritableCeiling(entry.BlockGuid, entry.Instance)
-            || entry.Kind != WmiValueKind.U8)
+        if (entry is null || !entry.CanWrite || SafetyRules.IsForbiddenInstance(entry.BlockGuid, entry.Instance)
+            || SafetyRules.CeilingFor(entry.BlockGuid, entry.Instance) is null || entry.Kind != WmiValueKind.U8)
             throw new WriteRefusedException($"Refused write of {requested.BlockName} instance {requested.Instance}: not writable.");
-        if (!restoring && !ExperimentalEnabled)
-            throw new WriteRefusedException("Experimental controls are off.");
+        return entry;
+    }
 
+    private void RawSet(AllowlistEntry entry, byte value)
+    {
         lock (_gate)
         {
             if (!_started) throw new InvalidOperationException("Broker not started.");
-            // Write a buffer the same size the firmware returns for this instance (the value in
-            // byte 0, little endian, rest zero), so the set matches the query's shape.
+            // Write a buffer the same size the firmware returns for this instance (value in byte 0, rest zero).
             var size = Math.Max(1, _transport.Query(entry.BlockGuid, entry.Instance).Length);
             var buffer = new byte[size];
             buffer[0] = value;
             _transport.Set(entry.BlockGuid, entry.Instance, buffer);
         }
-        var readBack = ReadInstance(entry);
-        if (readBack != value)
-            throw new WriteVerifyFailedException($"{entry.BlockName} instance {entry.Instance}: wrote {value}, read back {readBack}.");
     }
 
     internal static int Decode(WmiValueKind kind, byte[] data) => kind switch

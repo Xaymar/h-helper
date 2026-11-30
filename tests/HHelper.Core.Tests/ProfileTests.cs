@@ -26,12 +26,31 @@ public class ProfileTests
     }
 
     [Fact]
-    public void ShippedProfileOnlyMarksFanTablesWritable()
+    public void ShippedProfileWritesStayWithinTheCodeCeiling()
     {
-        var writable = Shibela.Profile().Entries.Where(e => e.CanWriteExperimental).ToList();
-        Assert.Equal(26, writable.Count); // 2 fans x (6 thresholds + 7 speeds)
-        Assert.All(writable, e => Assert.True(SafetyRules.IsWritableCeiling(e.BlockGuid, e.Instance)));
-        Assert.False(Shibela.Profile().Source.FanCurves!.WriteEnabled); // spec 3.6: disabled until Q1/Q3
+        var writable = Shibela.Profile().Entries.Where(e => e.CanWrite).ToList();
+        Assert.Equal(16, writable.Count); // 2 fans x 6 speeds + perf mode, fan mode, webcam, forced discharge
+        Assert.All(writable, e => Assert.NotNull(SafetyRules.CeilingFor(e.BlockGuid, e.Instance)));
+        var p = Shibela.Profile();
+        Assert.False(p.Find(SafetyRules.MsiCpu, 17)!.CanWrite);
+        Assert.False(p.Find(SafetyRules.MsiCpu, 5)!.CanWrite);
+        Assert.False(p.Find(SafetyRules.MsiSystem, 8)!.CanWrite);
+        Assert.False(p.Find(SafetyRules.MsiDevice, 1)!.CanWrite);
+    }
+
+    [Fact]
+    public void CeilingRefusesForbiddenPerformanceValuesAndForeignBits()
+    {
+        Assert.False(SafetyRules.AllowsValue(SafetyRules.MsiSystem, 7, 0xC3));
+        Assert.False(SafetyRules.AllowsValue(SafetyRules.MsiSystem, 7, 0xC5));
+        Assert.False(SafetyRules.AllowsValue(SafetyRules.MsiSystem, 7, 0xC6));
+        Assert.True(SafetyRules.AllowsValue(SafetyRules.MsiSystem, 7, 0xC4));
+        Assert.False(SafetyRules.AllowsValue(SafetyRules.MsiCpu, 11, 101));
+        Assert.False(SafetyRules.AllowsBits(SafetyRules.MsiDevice, 0, 0x40));
+        Assert.False(SafetyRules.AllowsBits(SafetyRules.MsiAp, 0, 0x02));
+        Assert.False(SafetyRules.AllowsBits(SafetyRules.MsiSystem, 9, 0x01));
+        Assert.Null(SafetyRules.CeilingFor(SafetyRules.MsiCpu, 17));
+        Assert.Null(SafetyRules.CeilingFor(SafetyRules.MsiCpu, 5));
     }
 
     [Fact]
@@ -41,7 +60,8 @@ public class ProfileTests
         Assert.Equal(1, p.Feature("cpu.temperature").Single().Instance);
         Assert.Equal(SafetyRules.MsiVga, p.Feature("gpu.temperature").Single().BlockGuid);
         Assert.Equal(new[] { 5, 6, 7, 8, 9, 10 }, p.Feature("cpu.curve.threshold").Select(e => e.Instance));
-        Assert.Equal(new[] { 11, 12, 13, 14, 15, 16, 17 }, p.Feature("gpu.curve.speed").Select(e => e.Instance));
+        Assert.Equal(new[] { 11, 12, 13, 14, 15, 16 }, p.Feature("gpu.curve.speed").Select(e => e.Instance));
+        Assert.Equal(17, p.Feature("gpu.curve.speedLast").Single().Instance);
         Assert.Equal(28, p.Feature("ec.info").Count);
         Assert.Equal(7, p.Feature("fan.cpu.tach.high").Single().Instance);
         Assert.Equal(4, p.Feature("fan.gpu.tach.low").Single().Instance);
@@ -76,8 +96,31 @@ public class ProfileTests
     {
         var json = Mutate(
             "\"block\": \"MSI_Power\",          \"instance\": 0,",
-            "\"block\": \"MSI_Power\",          \"instance\": 0, \"writeExperimental\": true,");
+            "\"block\": \"MSI_Power\",          \"instance\": 0, \"write\": { \"mask\": \"0x01\" },");
         Assert.Throws<ProfileException>(() => ProfileLoader.Compile(json));
+    }
+
+    [Fact]
+    public void RejectsProfileThatWidensACeiling()
+    {
+        Assert.Throws<ProfileException>(() => ProfileLoader.Compile(Mutate("\"0xC4\" ] }", "\"0xC4\", \"0xC5\" ] }")));
+        Assert.Throws<ProfileException>(() => ProfileLoader.Compile(Mutate("\"write\": { \"mask\": \"0x02\" }", "\"write\": { \"mask\": \"0x42\" }")));
+        Assert.Throws<ProfileException>(() => ProfileLoader.Compile(Mutate("\"write\": { \"mask\": \"0xD0\" }", "\"write\": { \"mask\": \"0xD1\" }")));
+    }
+
+    [Fact]
+    public void RejectsProfileThatMakesTheSeventhPointWritable()
+    {
+        var json = Mutate(
+            "\"instance\": 17,      \"spec\": \"2/2.3\",",
+            "\"instance\": 17,      \"spec\": \"2/2.3\",  \"write\": { \"min\": 0, \"max\": 100 },");
+        Assert.Throws<ProfileException>(() => ProfileLoader.Compile(json));
+    }
+
+    [Fact]
+    public void RejectsSchema1()
+    {
+        Assert.Throws<ProfileException>(() => ProfileLoader.Compile(Mutate("\"schema\": 2", "\"schema\": 1")));
     }
 
     [Fact]

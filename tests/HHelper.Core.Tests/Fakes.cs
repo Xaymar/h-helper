@@ -1,4 +1,5 @@
 using HHelper.Core.Broker;
+using HHelper.Core.Platform;
 using HHelper.Core.Profiles;
 using HHelper.Core.Settings;
 using HHelper.Core.Wmi;
@@ -41,6 +42,7 @@ internal sealed class FakeTransport : IWmiBlockTransport
     }
 
     public IEnumerable<(Guid, int)> Touched => Log.Where(l => l.Op != "probe").Select(l => (l.Guid, l.Instance));
+    public List<(string Op, Guid Guid, int Instance, int Value)> Sets => Log.Where(l => l.Op == "set").ToList();
 
     public void Dispose() { }
 }
@@ -53,17 +55,99 @@ internal sealed class FakeEvents : IWmiEventSource
     public void Dispose() { }
 }
 
-internal sealed class MemorySnapshots : ISnapshotStore
+internal sealed class FakeClock : IClock
 {
-    public readonly Dictionary<string, FanSnapshot> Items = new();
-    public FanSnapshot? Load(string fan) => Items.GetValueOrDefault(fan);
-    public void Save(FanSnapshot snapshot) => Items[snapshot.Fan] = snapshot;
-    public void Delete(string fan) => Items.Remove(fan);
+    public DateTimeOffset Now { get; set; } = new(2026, 11, 30, 12, 0, 0, TimeSpan.Zero);
+    public void Sleep(TimeSpan duration) => Now += duration;
+    public void Advance(TimeSpan by) => Now += by;
+}
+
+internal sealed class FakeProcesses : IProcessProbe
+{
+    public readonly HashSet<string> RunningNames = new(StringComparer.OrdinalIgnoreCase);
+    public IReadOnlyList<string> Running(IEnumerable<string> names) => names.Where(RunningNames.Contains).ToList();
+}
+
+/// <summary>A battery that follows the fake firmware: with the forced-discharge bit set, Windows sees battery power.</summary>
+internal sealed class FakeBattery(FakeTransport t) : IBatteryMonitor
+{
+    public bool ChargerPlugged = true;
+    public bool Present = true;
+    public int Percent = 80;
+    public bool ForcedDischargeWorks = true;
+    public int FullMwh = 50000;
+
+    private bool Forced => ForcedDischargeWorks && (t.Values.GetValueOrDefault((SafetyRules.MsiAp, 0)) & 1) != 0;
+
+    public BatterySample Read()
+    {
+        var ac = ChargerPlugged && !Forced;
+        var rate = ac ? (Percent < 100 ? 20000 : 0) : -30000;
+        return new BatterySample(ac, Present, Percent, ac && Percent < 100, rate, FullMwh * Percent / 100, FullMwh);
+    }
+}
+
+internal sealed class FakePolicy : IPowerPolicy
+{
+    public CriticalBatteryPolicy? Value = new(5, 2);
+    public CriticalBatteryPolicy? ReadCriticalBattery() => Value;
+}
+
+internal sealed class FakeLoad : ILoadGenerator
+{
+    public LoadLevel? Running;
+    public bool Paused { get; set; }
+    public int Starts;
+    public void Start(LoadLevel level) { Running = level; Starts++; }
+    public void Stop() { Running = null; Paused = false; }
+}
+
+internal sealed class FakeKeepAwake : IKeepAwake
+{
+    public bool Held;
+    public void Acquire(string reason) => Held = true;
+    public void Release() => Held = false;
+}
+
+internal sealed class FakeCameras(Func<int> count) : ICameraProbe
+{
+    public int PresentCameraCount() => count();
+}
+
+internal sealed class Rig
+{
+    public required MsiBroker Broker;
+    public required FakeTransport Transport;
+    public required FakeEvents Events;
+    public required MemorySnapshotStore Snapshots;
+    public required MemoryCheckStore Checks;
+    public required FakeProcesses Processes;
+    public required FakeClock Clock;
+    public required AppSettings Settings;
+    public readonly List<string> LogLines = new();
+
+    private FakeBattery? _battery;
+    public FakeBattery Battery => _battery ??= new FakeBattery(Transport);
+    public FakeLoad Load { get; } = new();
+
+    public CheckEnvironment Env => new()
+    {
+        Battery = Battery,
+        Load = Load,
+        Cameras = new FakeCameras(() => (Transport.Values.GetValueOrDefault((SafetyRules.MsiDevice, 0)) & 0x02) != 0 ? 1 : 0),
+    };
+
+    /// <summary>Marks checks as passed for the current EC firmware, as if the user had run them.</summary>
+    public void Pass(params string[] ids)
+    {
+        foreach (var id in ids) Checks.Save(new CheckResult(id, true, "test", Broker.EcFirmware, Clock.Now));
+    }
 }
 
 internal static class Shibela
 {
     public const string Board = "MS-158L";
+    public const string Ec = "158LEMS1.106";
 
     public static string ProfileJson()
     {
@@ -73,34 +157,60 @@ internal static class Shibela
         return File.ReadAllText(Path.Combine(dir ?? throw new FileNotFoundException("profiles dir"), "profiles", "msi-ms-158l.json"));
     }
 
-    public static CompiledProfile Profile(bool fanWritesEnabled = false)
+    public static CompiledProfile Profile() => CompiledProfile.From(ProfileLoader.Parse(ProfileJson()));
+
+    public static readonly byte[] CpuThresholds = [55, 64, 73, 76, 82, 88];
+    public static readonly byte[] CpuSpeeds = [38, 43, 48, 54, 60, 70];
+    public const byte CpuSpeedLast = 85;
+
+    /// <summary>The values read live on Shibela (MS-158L), plus EC info and the other bytes the features read.</summary>
+    public static void Seed(FakeTransport t)
     {
-        var p = ProfileLoader.Parse(ProfileJson());
-        p.FanCurves!.WriteEnabled = fanWritesEnabled;
-        return CompiledProfile.From(p);
+        for (var i = 0; i < 6; i++) t.Values[(SafetyRules.MsiCpu, 5 + i)] = CpuThresholds[i];
+        for (var i = 0; i < 6; i++) t.Values[(SafetyRules.MsiCpu, 11 + i)] = CpuSpeeds[i];
+        t.Values[(SafetyRules.MsiCpu, 17)] = CpuSpeedLast;
+        byte[] gpuT = [55, 60, 65, 70, 75, 80];
+        byte[] gpuS = [0, 43, 48, 54, 60, 70];
+        for (var i = 0; i < 6; i++) t.Values[(SafetyRules.MsiVga, 5 + i)] = gpuT[i];
+        for (var i = 0; i < 6; i++) t.Values[(SafetyRules.MsiVga, 11 + i)] = gpuS[i];
+        t.Values[(SafetyRules.MsiVga, 17)] = 85;
+
+        for (var i = 0; i < Ec.Length; i++) t.Values[(SafetyRules.MsiSoftware, 6 + i)] = Ec[i];
+        t.Values[(SafetyRules.MsiSystem, 7)] = 0xC0;  // balanced
+        t.Values[(SafetyRules.MsiSystem, 9)] = 0x0D;  // auto, with unrelated low bits set
+        t.Values[(SafetyRules.MsiDevice, 0)] = 0x0B;  // webcam on, other bits set
+        t.Values[(SafetyRules.MsiDevice, 1)] = 0x02;  // webcam switchable
+        t.Values[(SafetyRules.MsiAp, 0)] = 0x80;      // forced discharge clear, an unrelated bit set
+        t.Values[(SafetyRules.MsiCpu, 1)] = 60;
     }
 
-    /// <summary>A plausible factory fan table: thresholds 50..75, speeds 0..100 [values invented for tests].</summary>
-    public static void SeedFactoryTable(FakeTransport t)
-    {
-        byte[] thresholds = [50, 55, 60, 65, 70, 75];
-        byte[] speeds = [0, 40, 50, 60, 70, 80, 100];
-        foreach (var guid in new[] { SafetyRules.MsiCpu, SafetyRules.MsiVga })
-        {
-            for (var i = 0; i < 6; i++) t.Values[(guid, 5 + i)] = thresholds[i];
-            for (var i = 0; i < 7; i++) t.Values[(guid, 11 + i)] = speeds[i];
-        }
-    }
-
-    public static (MsiBroker Broker, FakeTransport Transport, FakeEvents Events, MemorySnapshots Snapshots, AppSettings Settings)
-        Create(bool fanWritesEnabled = false, bool experimental = false, string board = Board)
+    public static Rig Create(bool experimental = false, string board = Board, bool start = false)
     {
         var t = new FakeTransport();
-        SeedFactoryTable(t);
-        var e = new FakeEvents();
-        var s = new MemorySnapshots();
+        Seed(t);
         var settings = new AppSettings { ExperimentalControlsForBoard = experimental ? Board : null };
-        var broker = new MsiBroker(Profile(fanWritesEnabled), board, t, e, () => settings, s);
-        return (broker, t, e, s, settings);
+        var rig = new Rig
+        {
+            Transport = t,
+            Events = new FakeEvents(),
+            Snapshots = new MemorySnapshotStore(),
+            Checks = new MemoryCheckStore(),
+            Processes = new FakeProcesses(),
+            Clock = new FakeClock(),
+            Settings = settings,
+            Broker = null!,
+        };
+        rig.Broker = new MsiBroker(Profile(), board, t, new BrokerServices
+        {
+            Events = rig.Events,
+            Settings = () => settings,
+            Snapshots = rig.Snapshots,
+            Checks = rig.Checks,
+            Processes = rig.Processes,
+            Clock = rig.Clock,
+        });
+        rig.Broker.Log += rig.LogLines.Add;
+        if (start) rig.Broker.Start();
+        return rig;
     }
 }

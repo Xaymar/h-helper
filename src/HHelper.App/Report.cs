@@ -14,7 +14,9 @@ internal static class Report
     public static int Write(string path)
     {
         using var host = new HardwareHost(new SettingsStore(SettingsStore.DefaultPath));
-        host.Start(startPolling: false);
+        var messages = new List<string>();
+        host.Message += m => { lock (messages) messages.Add(m); };
+        host.Start(interactive: false);
 
         var events = new List<MsiEvent>();
         host.EventLogged += e => { lock (events) events.Add(e); };
@@ -23,6 +25,7 @@ internal static class Report
         object? battery = null;
         Dictionary<string, FanCurve>? fans = null;
         Diagnostics? diagnostics = null;
+        object? features = null;
         string? error = null;
 
         if (host.Broker is { } broker)
@@ -38,6 +41,23 @@ internal static class Report
                 var (main, second) = broker.GetBatteryExtras();
                 battery = new { main, second };
                 fans = broker.Fans.ToDictionary(f => f, broker.GetFanCurve);
+                features = new
+                {
+                    performance = broker.GetPerformanceMode(),
+                    fanMode = broker.GetFanMode(),
+                    webcam = broker.GetWebcam(),
+                    msiCenterRunning = broker.ConflictingControlProcesses(),
+                    checks = broker.CheckResults(),
+                    status = Enum.GetValues<Feature>().ToDictionary(f => f.ToString(), broker.Status),
+                    lighting = host.Lighting is { } l ? new
+                    {
+                        firmware = l.Firmware,
+                        r1 = l.CheckPassed(CheckIds.R1),
+                        state = l.CheckPassed(CheckIds.R1) ? l.ReadState().ToString() : null,
+                        stateRaw = l.CheckPassed(CheckIds.R1) ? Convert.ToHexString(l.ReadState().Raw) : null,
+                        status = l.Status(),
+                    } : null,
+                };
             }
             catch (Exception e)
             {
@@ -56,7 +76,9 @@ internal static class Report
             telemetry = samples,
             battery,
             fans,
+            features,
             events,
+            messages,
             error,
         };
 
