@@ -17,6 +17,15 @@ internal static class Program
             return Report.Write(path);
         }
 
+        // "--boot-check": run by the SYSTEM start-up task (part 2, 4.6). Restores an interrupted calibration
+        // and clears a leftover forced-discharge flag, then exits.
+        if (args.Any(a => a.Equals("--boot-check", StringComparison.OrdinalIgnoreCase)))
+        {
+            using var boot = new HardwareHost(new SettingsStore(SettingsStore.DefaultPath));
+            boot.Start(interactive: false, bootCheck: true);
+            return boot.Broker is null ? 1 : 0;
+        }
+
         using var mutex = new Mutex(true, @"Local\H-Helper-SingleInstance", out var first);
         if (!first) return 0;
 

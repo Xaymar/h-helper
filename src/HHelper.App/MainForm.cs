@@ -4,15 +4,17 @@ using HHelper.Core.Broker;
 namespace HHelper.App;
 
 /// <summary>Main window. Layout is built in code (no designer files), per the design doc.</summary>
-internal sealed class MainForm : Form
+internal sealed partial class MainForm : Form
 {
     private readonly HardwareHost _host;
     private readonly SynchronizationContext _ui;
     private readonly Dictionary<string, Label> _values = new();
     private readonly TextBox _diagnostics = ReadOnlyText();
     private readonly TextBox _log = ReadOnlyText();
-    private readonly Dictionary<string, FanEditor> _fanEditors = new();
+    private readonly Label _warning = new() { Dock = DockStyle.Top, AutoSize = false, Height = 0, ForeColor = Color.DarkRed, Padding = new Padding(8, 4, 8, 4) };
+    private readonly System.Windows.Forms.Timer _refreshTimer = new() { Interval = 3000 };
     private bool _allowClose;
+    private bool _updating;
 
     public MainForm(HardwareHost host)
     {
@@ -22,17 +24,21 @@ internal sealed class MainForm : Form
         Text = "H-Helper";
         Icon = SystemIcons.Application;
         StartPosition = FormStartPosition.CenterScreen;
-        MinimumSize = new Size(640, 520);
-        Size = new Size(760, 600);
+        MinimumSize = new Size(720, 600);
+        Size = new Size(820, 680);
         Font = new Font("Segoe UI", 9f);
 
         var status = new Label { Dock = DockStyle.Top, Height = 28, Padding = new Padding(8, 6, 8, 0), Text = host.Status, AutoEllipsis = true };
         var tabs = new TabControl { Dock = DockStyle.Fill };
         tabs.TabPages.Add(BuildOverview());
         tabs.TabPages.Add(BuildFans());
+        tabs.TabPages.Add(BuildLighting());
+        tabs.TabPages.Add(BuildCalibration());
+        tabs.TabPages.Add(BuildChecks());
         tabs.TabPages.Add(BuildDiagnostics());
         tabs.TabPages.Add(BuildSettings());
         Controls.Add(tabs);
+        Controls.Add(_warning);
         Controls.Add(status);
 
         host.TelemetryUpdated += OnTelemetry;
@@ -42,7 +48,12 @@ internal sealed class MainForm : Form
         if (host.LastTelemetry is { } t) ShowTelemetry(t);
         host.RequestDiagnostics();
         RefreshDiagnosticsText();
-        RefreshFanState();
+        ReloadFans();
+        ReloadLighting();
+
+        _refreshTimer.Tick += (_, _) => { if (Visible) RefreshControls(); };
+        _refreshTimer.Start();
+        RefreshControls();
     }
 
     public void AllowClose() => _allowClose = true;
@@ -56,6 +67,7 @@ internal sealed class MainForm : Form
             Hide();
             return;
         }
+        _refreshTimer.Stop();
         _host.TelemetryUpdated -= OnTelemetry;
         _host.DiagnosticsUpdated -= OnDiagnostics;
         _host.EventLogged -= OnEvent;
@@ -63,41 +75,181 @@ internal sealed class MainForm : Form
         base.OnFormClosing(e);
     }
 
+    // ---- Shared state refresh -------------------------------------------------------------
+
+    private sealed record Snapshot(
+        PerformanceReading Perf,
+        FanModeReading Fan,
+        bool? Webcam,
+        IReadOnlyDictionary<Feature, FeatureStatus> Status,
+        IReadOnlyList<string> Conflicts,
+        FeatureStatus Lighting,
+        bool LightingParameters);
+
+    /// <summary>Reads the feature state off the UI thread, then updates every tab's controls.</summary>
+    private async void RefreshControls()
+    {
+        if (_host.Broker is not { } broker) return;
+        Snapshot s;
+        try
+        {
+            s = await Task.Run(() => new Snapshot(
+                broker.GetPerformanceMode(),
+                broker.GetFanMode(),
+                broker.GetWebcam(),
+                Enum.GetValues<Feature>().ToDictionary(f => f, broker.Status),
+                broker.ConflictingControlProcesses(),
+                _host.Lighting?.Status() ?? FeatureStatus.No("Not available."),
+                _host.Lighting?.ParametersConfirmed ?? false));
+        }
+        catch (Exception e)
+        {
+            OnMessage($"Reading the feature state failed: {e.Message}");
+            return;
+        }
+        if (IsDisposed) return;
+
+        _warning.Text = s.Conflicts.Count > 0
+            ? $"MSI Center is running ({string.Join(", ", s.Conflicts)}). Performance, fan and battery controls are off while it runs, so the two tools do not fight. H-Helper never stops MSI's services."
+            : "";
+        _warning.Height = s.Conflicts.Count > 0 ? 40 : 0;
+
+        _updating = true;
+        try
+        {
+            ShowOverviewControls(s);
+            ShowFanControls(s);
+            ShowLightingControls(s);
+            ShowCalibrationControls(s);
+        }
+        finally { _updating = false; }
+        RefreshChecks();
+    }
+
+    /// <summary>Runs a hardware action off the UI thread; shows refusals and failures in a dialog.</summary>
+    private async Task<bool> Run(string what, Action action)
+    {
+        try
+        {
+            await Task.Run(action);
+            return true;
+        }
+        catch (Exception e)
+        {
+            MessageBox.Show(this, e.Message, what, MessageBoxButtons.OK, e is WriteRefusedException ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+            return false;
+        }
+        finally { RefreshControls(); }
+    }
+
     // ---- Overview -----------------------------------------------------------------------
+
+    private readonly ComboBox _perf = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 160 };
+    private readonly Label _perfReason = Reason();
+    private readonly ComboBox _fanMode = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 160 };
+    private readonly Label _fanModeReason = Reason();
+    private readonly CheckBox _webcam = new() { Text = "Webcam on", AutoSize = true };
+    private readonly Label _webcamReason = Reason();
 
     private TabPage BuildOverview()
     {
-        var page = new TabPage("Overview") { Padding = new Padding(12) };
-        var grid = Grid(2);
+        var page = new TabPage("Overview") { Padding = new Padding(12), AutoScroll = true };
+        var grid = Grid(3);
         void Row(string key, string label)
         {
             grid.Controls.Add(new Label { Text = label, AutoSize = true, Margin = new Padding(0, 6, 24, 6) });
             var value = new Label { Text = "–", AutoSize = true, Margin = new Padding(0, 6, 0, 6), Font = new Font(Font, FontStyle.Bold) };
             grid.Controls.Add(value);
+            grid.SetColumnSpan(value, 2);
             _values[key] = value;
         }
         Row("cpuTemp", "CPU temperature");
         Row("gpuTemp", "GPU / system temperature");
-        Row("cpuFan", "CPU fan speed (raw, fan-table scale)");
-        Row("gpuFan", "GPU fan speed (raw, fan-table scale)");
+        Row("cpuFan", "CPU fan duty");
+        Row("gpuFan", "GPU fan duty");
         Row("cpuTach", "CPU fan tachometer (raw)");
         Row("gpuTach", "GPU fan tachometer (raw)");
         Row("power", "Power source (Windows)");
-        Row("ecAc", "AC adapter (EC flag, cross-check)");
         Row("updated", "Last update");
 
-        var note = new Label
+        void AddControl(string label, Control control, Label reason)
         {
-            AutoSize = true,
-            MaximumSize = new Size(680, 0),
-            Margin = new Padding(0, 16, 0, 0),
-            ForeColor = SystemColors.GrayText,
-            Text = "Fan values and tachometer readings are shown raw: the RPM conversion and the fan speed scale are not confirmed for this model yet.",
+            grid.Controls.Add(new Label { Text = label, AutoSize = true, Margin = new Padding(0, 10, 24, 6) });
+            control.Margin = new Padding(0, 6, 12, 6);
+            grid.Controls.Add(control);
+            grid.Controls.Add(reason);
+        }
+        var header = new Label { Text = "Controls", AutoSize = true, Font = new Font(Font, FontStyle.Bold), Margin = new Padding(0, 16, 0, 4) };
+        grid.Controls.Add(header);
+        grid.SetColumnSpan(header, 3);
+
+        _perf.Items.AddRange((_host.Broker?.PerformanceModes ?? []).Select(Title).ToArray<object>());
+        _perf.SelectedIndexChanged += async (_, _) =>
+        {
+            if (_updating || _perf.SelectedIndex < 0 || _host.Broker is not { } b) return;
+            var mode = b.PerformanceModes[_perf.SelectedIndex];
+            await Run("Performance mode not changed", () => b.SetPerformanceMode(mode));
         };
-        grid.Controls.Add(note);
-        grid.SetColumnSpan(note, 2);
+        AddControl("Performance mode", _perf, _perfReason);
+
+        _fanMode.Items.AddRange(["Auto", "Silent", "Custom curve"]);
+        _fanMode.SelectedIndexChanged += async (_, _) =>
+        {
+            if (_updating || _host.Broker is not { } b) return;
+            switch (_fanMode.SelectedIndex)
+            {
+                case 0: await Run("Fan mode not changed", () => b.SetFanMode(FanMode.Auto)); break;
+                case 1: await Run("Fan mode not changed", () => b.SetFanMode(FanMode.Silent)); break;
+                case 2:
+                    MessageBox.Show(this, "Set a custom curve on the Fan curves tab.", "Custom fan curve", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    RefreshControls();
+                    break;
+            }
+        };
+        AddControl("Fan mode", _fanMode, _fanModeReason);
+
+        _webcam.CheckedChanged += async (_, _) =>
+        {
+            if (_updating || _host.Broker is not { } b) return;
+            var on = _webcam.Checked;
+            await Run("Webcam not changed", () => b.SetWebcam(on));
+        };
+        AddControl("Webcam", _webcam, _webcamReason);
+
+        var touchpad = new Button { Text = "Toggle touchpad", AutoSize = true };
+        touchpad.Click += (_, _) =>
+        {
+            try { Touchpad.Toggle(); }
+            catch (Exception e) { MessageBox.Show(this, e.Message, "Touchpad", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+        };
+        var touchpadNote = Reason();
+        touchpadNote.Text = "Sends the Windows touchpad shortcut (Ctrl + Win + F24). The current state cannot be read.";
+        AddControl("Touchpad", touchpad, touchpadNote);
+
         page.Controls.Add(grid);
         return page;
+    }
+
+    private void ShowOverviewControls(Snapshot s)
+    {
+        var calibrating = _host.Calibration?.Active == true;
+        var perf = calibrating ? FeatureStatus.No("A battery calibration is running.") : s.Status[Feature.PerformanceMode];
+        _perf.SelectedIndex = s.Perf.Name is { } n && _host.Broker!.PerformanceModes.ToList().IndexOf(n) is var i and >= 0 ? i : -1;
+        _perf.Enabled = perf.Available;
+        _perfReason.Text = perf.Available
+            ? (s.Perf.Name is null ? $"Reads 0x{s.Perf.Raw:X2}" : "")
+            : perf.Reason;
+
+        var auto = calibrating ? FeatureStatus.No("A battery calibration is running.") : s.Status[Feature.FanModeAuto];
+        var silent = s.Status[Feature.FanModeSilent];
+        _fanMode.SelectedIndex = s.Fan.Mode switch { FanMode.Auto => 0, FanMode.Silent => 1, FanMode.Custom => 2, _ => -1 };
+        _fanMode.Enabled = auto.Available;
+        _fanModeReason.Text = !auto.Available ? auto.Reason : !silent.Available ? $"Silent: {silent.Reason}" : "";
+
+        var cam = s.Status[Feature.Webcam];
+        _webcam.Checked = s.Webcam == true;
+        _webcam.Enabled = cam.Available && s.Webcam is not null;
+        _webcamReason.Text = cam.Available ? "" : cam.Reason;
     }
 
     private void OnTelemetry(Telemetry t) => _ui.Post(_ => ShowTelemetry(t), null);
@@ -107,104 +259,13 @@ internal sealed class MainForm : Form
         if (IsDisposed) return;
         _values["cpuTemp"].Text = t.CpuTemperatureC is int c ? $"{c} °C" : "n/a";
         _values["gpuTemp"].Text = t.GpuTemperatureC is int g ? $"{g} °C" : "n/a";
-        _values["cpuFan"].Text = t.CpuFanSpeedRaw?.ToString() ?? "n/a";
-        _values["gpuFan"].Text = t.GpuFanSpeedRaw?.ToString() ?? "n/a";
+        _values["cpuFan"].Text = t.CpuFanDuty is int cf ? $"{cf} %" : "n/a";
+        _values["gpuFan"].Text = t.GpuFanDuty is int gf ? $"{gf} %" : "n/a";
         _values["cpuTach"].Text = t.CpuFanTach.ToString();
         _values["gpuTach"].Text = t.GpuFanTach.ToString();
         var ps = SystemInformation.PowerStatus;
         _values["power"].Text = $"{(ps.PowerLineStatus == PowerLineStatus.Online ? "AC" : ps.PowerLineStatus == PowerLineStatus.Offline ? "Battery" : "Unknown")}, battery {ps.BatteryLifePercent:P0}";
-        _values["ecAc"].Text = t.OnAc is bool ac ? (ac ? "connected" : "not connected") : "n/a";
         _values["updated"].Text = t.At.ToString("HH:mm:ss");
-    }
-
-    // ---- Fans ---------------------------------------------------------------------------
-
-    private TabPage BuildFans()
-    {
-        var page = new TabPage("Fan curves") { Padding = new Padding(12), AutoScroll = true };
-        var stack = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true };
-
-        stack.Controls.Add(new Label
-        {
-            AutoSize = true,
-            MaximumSize = new Size(700, 0),
-            Text = "The fan table is read from the laptop's embedded controller. Thresholds are the temperatures (°C) where the fan steps up; " +
-                   "speed points are one per step. Editing is experimental and only possible when this model's profile allows it and experimental controls are on in Settings.",
-        });
-
-        if (_host.Broker is { } broker)
-        {
-            foreach (var fan in broker.Fans)
-            {
-                var label = broker.Profile.Source.FanCurves!.Fans[fan].Label;
-                var editor = new FanEditor(fan, label, Reload, Apply, Restore);
-                _fanEditors[fan] = editor;
-                stack.Controls.Add(editor);
-            }
-        }
-        else
-        {
-            stack.Controls.Add(new Label { AutoSize = true, Text = "Hardware access is not available.", Margin = new Padding(0, 12, 0, 0) });
-        }
-
-        page.Controls.Add(stack);
-        return page;
-    }
-
-    private void RefreshFanState()
-    {
-        if (_host.Broker is not { } broker) return;
-        var canWrite = broker.FanCurveWritesEnabledByProfile && broker.ExperimentalEnabled;
-        var reason = !broker.FanCurveWritesEnabledByProfile
-            ? broker.FanCurveWriteBlockedReason ?? "Fan curve writes are disabled for this model."
-            : !broker.ExperimentalEnabled ? "Turn on experimental controls in Settings to edit." : "Experimental: changes are verified and the factory table is saved first.";
-        foreach (var (fan, editor) in _fanEditors)
-        {
-            editor.SetWritable(canWrite, reason, broker.HasSnapshot(fan));
-            Reload(fan);
-        }
-    }
-
-    private async void Reload(string fan)
-    {
-        if (_host.Broker is not { } broker) return;
-        try
-        {
-            var curve = await Task.Run(() => broker.GetFanCurve(fan));
-            _fanEditors[fan].Show(curve);
-        }
-        catch (Exception e) { OnMessage($"Reading the {fan} fan table failed: {e.Message}"); }
-    }
-
-    private async void Apply(string fan, FanCurve curve)
-    {
-        if (_host.Broker is not { } broker) return;
-        var answer = MessageBox.Show(this,
-            "Write this fan table to the embedded controller?\n\nThe factory table is saved first and restored on exit unless you chose to keep the curve. " +
-            "Watch temperatures afterwards; use Restore factory if anything looks wrong.",
-            "Apply experimental fan curve", MessageBoxButtons.OKCancel, MessageBoxIcon.Warning);
-        if (answer != DialogResult.OK) return;
-        try
-        {
-            await Task.Run(() => broker.SetFanCurve(fan, curve));
-        }
-        catch (Exception e)
-        {
-            MessageBox.Show(this, e.Message, "Fan curve not applied", MessageBoxButtons.OK, MessageBoxIcon.Information);
-        }
-        RefreshFanState();
-    }
-
-    private async void Restore(string fan)
-    {
-        if (_host.Broker is not { } broker) return;
-        try
-        {
-            var restored = await Task.Run(() => broker.RestoreFactory(fan));
-            if (!restored) OnMessage($"No saved factory table for the {fan} fan, nothing to restore.");
-        }
-        catch (Exception e) { OnMessage($"Restore failed: {e.Message}"); }
-        RefreshFanState();
     }
 
     // ---- Diagnostics --------------------------------------------------------------------
@@ -247,9 +308,11 @@ internal sealed class MainForm : Form
                 sb.AppendLine($"WMI instance base: {d.WmiInstanceBase ?? "n/a"}");
                 sb.AppendLine($"Graphics: {d.GraphicsMode} (read-only)");
                 sb.AppendLine($"Mode A (raw): {Hex(d.ModeA)}   Mode B (raw): {Hex(d.ModeB)}");
-                sb.AppendLine($"Device flags (raw): {Hex(d.DeviceFlags)}");
-                sb.AppendLine($"Brightness level (raw): {Hex(d.DisplayBrightness)}");
-                sb.AppendLine($"Win/Fn swap candidate (raw): {Hex(d.WinFnSwapCandidate)}");
+                sb.AppendLine($"Performance mode (raw): {Hex(d.PerformanceRaw)}   Fan mode (raw): {Hex(d.FanModeRaw)}");
+                sb.AppendLine($"Device flags (raw): {Hex(d.DeviceFlags)}   Device caps (raw): {Hex(d.DeviceCaps)}");
+                sb.AppendLine($"Forced-discharge byte (raw): {Hex(d.ForcedDischargeRaw)}");
+                sb.AppendLine($"Brightness level (raw): {Hex(d.DisplayBrightness)}   Keyboard backlight (raw): {Hex(d.KeyboardBacklight)}");
+                if (_host.Lighting is { Firmware: { } fw }) sb.AppendLine($"Keyboard lighting controller firmware: {fw}");
                 sb.AppendLine();
                 sb.AppendLine("Main battery, raw values (units unconfirmed):");
                 foreach (var v in battery.Main) sb.AppendLine($"  {v.Block} {v.Instance,2}: {v.Value?.ToString() ?? "n/a",7}   {v.Note}");
@@ -283,18 +346,14 @@ internal sealed class MainForm : Form
 
     private TabPage BuildSettings()
     {
-        var page = new TabPage("Settings") { Padding = new Padding(12) };
+        var page = new TabPage("Settings") { Padding = new Padding(12), AutoScroll = true };
         var grid = Grid(1);
         var board = _host.Identity?.BaseBoardProduct ?? "unknown";
 
-        grid.Controls.Add(new Label { AutoSize = true, Font = new Font(Font, FontStyle.Bold), Text = "Experimental controls" });
-        grid.Controls.Add(new Label
-        {
-            AutoSize = true,
-            MaximumSize = new Size(680, 0),
-            Text = $"Experimental controls allow writes to the embedded controller for features the model profile marks as experimental. " +
-                   $"They are off by default. To turn them on, type this laptop's board ID ({board}).",
-        });
+        grid.Controls.Add(Heading("Experimental controls", 0));
+        grid.Controls.Add(Para(
+            $"Experimental controls allow writes for fan mode, fan curves, the webcam, keyboard lighting and battery calibration. " +
+            $"They are off by default. To turn them on, type this laptop's board ID ({board}). Performance mode only needs its checks to pass."));
         var row = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight };
         var input = new TextBox { Width = 160, Text = _host.Settings.ExperimentalControlsForBoard ?? "" };
         var apply = new Button { Text = "Save", AutoSize = true };
@@ -305,17 +364,41 @@ internal sealed class MainForm : Form
             _host.Settings.ExperimentalControlsForBoard = string.IsNullOrWhiteSpace(input.Text) ? null : input.Text.Trim();
             _host.SaveSettings();
             ShowState();
-            RefreshFanState();
+            RefreshControls();
         };
         ShowState();
         row.Controls.AddRange([input, apply, state]);
         grid.Controls.Add(row);
 
-        var keep = new CheckBox { AutoSize = true, Text = "Keep a custom fan curve when H-Helper exits (otherwise the factory table is restored)", Checked = _host.Settings.KeepFanCurveOnExit, Margin = new Padding(0, 12, 0, 0) };
+        var keep = new CheckBox { AutoSize = true, Text = "Keep a custom fan curve when H-Helper exits (otherwise the factory speeds and Auto are restored)", Checked = _host.Settings.KeepFanCurveOnExit, Margin = new Padding(0, 12, 0, 0) };
         keep.CheckedChanged += (_, _) => { _host.Settings.KeepFanCurveOnExit = keep.Checked; _host.SaveSettings(); };
         grid.Controls.Add(keep);
 
-        grid.Controls.Add(new Label { AutoSize = true, Font = new Font(Font, FontStyle.Bold), Text = "Startup", Margin = new Padding(0, 20, 0, 0) });
+        grid.Controls.Add(Heading("Performance mode by power source", 20));
+        grid.Controls.Add(Para("H-Helper can switch the performance mode when the charger is plugged in or removed. Leave both on \"Don't switch\" to keep this off."));
+        var modes = _host.Broker?.PerformanceModes ?? [];
+        ComboBox ModeBox(string? current, Action<string?> set)
+        {
+            var box = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 160 };
+            box.Items.Add("Don't switch");
+            box.Items.AddRange(modes.Select(Title).ToArray<object>());
+            box.SelectedIndex = current is null ? 0 : modes.ToList().IndexOf(current) + 1;
+            box.SelectedIndexChanged += (_, _) =>
+            {
+                set(box.SelectedIndex <= 0 ? null : modes[box.SelectedIndex - 1]);
+                _host.SaveSettings();
+                _host.ApplyPowerSourceMode();
+            };
+            return box;
+        }
+        var power = new TableLayoutPanel { AutoSize = true, ColumnCount = 2 };
+        power.Controls.Add(new Label { Text = "On AC", AutoSize = true, Margin = new Padding(0, 6, 12, 0) });
+        power.Controls.Add(ModeBox(_host.Settings.AcPerformanceMode, m => _host.Settings.AcPerformanceMode = m));
+        power.Controls.Add(new Label { Text = "On battery", AutoSize = true, Margin = new Padding(0, 6, 12, 0) });
+        power.Controls.Add(ModeBox(_host.Settings.BatteryPerformanceMode, m => _host.Settings.BatteryPerformanceMode = m));
+        grid.Controls.Add(power);
+
+        grid.Controls.Add(Heading("Startup", 20));
         var autostart = new CheckBox { AutoSize = true, Text = "Start H-Helper when I sign in (scheduled task, runs elevated)", Checked = Autostart.IsEnabled() };
         autostart.CheckedChanged += (_, _) =>
         {
@@ -323,12 +406,23 @@ internal sealed class MainForm : Form
             catch (Exception e) { OnMessage($"Changing autostart failed: {e.Message}"); }
         };
         grid.Controls.Add(autostart);
+        grid.Controls.Add(Para(Autostart.BootCheckRegistered()
+            ? "The boot check task is registered: at every start-up it restores an interrupted battery calibration."
+            : "The boot check task is registered automatically before the first battery calibration."));
 
         page.Controls.Add(grid);
         return page;
     }
 
     // ---- Helpers ------------------------------------------------------------------------
+
+    private static string Title(string s) => s.Length == 0 ? s : char.ToUpperInvariant(s[0]) + s[1..];
+
+    private static Label Reason() => new() { AutoSize = true, MaximumSize = new Size(420, 0), ForeColor = SystemColors.GrayText, Margin = new Padding(0, 10, 0, 6) };
+
+    private Label Heading(string text, int top) => new() { AutoSize = true, Font = new Font(Font, FontStyle.Bold), Text = text, Margin = new Padding(0, top, 0, 4) };
+
+    private static Label Para(string text) => new() { AutoSize = true, MaximumSize = new Size(740, 0), Text = text, Margin = new Padding(0, 2, 0, 6) };
 
     private static TableLayoutPanel Grid(int columns)
     {
@@ -346,81 +440,4 @@ internal sealed class MainForm : Form
         WordWrap = false,
         Font = new Font("Consolas", 9f),
     };
-}
-
-/// <summary>One fan's table: N thresholds and N+1 speed points as numeric inputs.</summary>
-internal sealed class FanEditor : GroupBox
-{
-    private readonly string _fan;
-    private readonly List<NumericUpDown> _thresholds = new();
-    private readonly List<NumericUpDown> _speeds = new();
-    private readonly TableLayoutPanel _grid = new() { AutoSize = true, Dock = DockStyle.Top };
-    private readonly Button _apply = new() { Text = "Apply (experimental)", AutoSize = true, Enabled = false };
-    private readonly Button _restore = new() { Text = "Restore factory", AutoSize = true, Enabled = false };
-    private readonly Label _state = new() { AutoSize = true, MaximumSize = new Size(660, 0), ForeColor = SystemColors.GrayText };
-
-    public FanEditor(string fan, string label, Action<string> reload, Action<string, FanCurve> apply, Action<string> restore)
-    {
-        _fan = fan;
-        Text = label;
-        Width = 700;
-        AutoSize = true;
-        Padding = new Padding(8);
-
-        var buttons = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Bottom, FlowDirection = FlowDirection.LeftToRight };
-        var reloadButton = new Button { Text = "Reload", AutoSize = true };
-        reloadButton.Click += (_, _) => reload(_fan);
-        _apply.Click += (_, _) => apply(_fan, Current());
-        _restore.Click += (_, _) => restore(_fan);
-        buttons.Controls.AddRange([reloadButton, _apply, _restore]);
-
-        var stack = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false };
-        stack.Controls.Add(_grid);
-        stack.Controls.Add(_state);
-        stack.Controls.Add(buttons);
-        Controls.Add(stack);
-    }
-
-    public void Show(FanCurve curve)
-    {
-        if (_thresholds.Count != curve.Thresholds.Count || _speeds.Count != curve.Speeds.Count) Build(curve.Thresholds.Count, curve.Speeds.Count);
-        for (var i = 0; i < curve.Thresholds.Count; i++) _thresholds[i].Value = curve.Thresholds[i];
-        for (var i = 0; i < curve.Speeds.Count; i++) _speeds[i].Value = curve.Speeds[i];
-    }
-
-    public void SetWritable(bool writable, string reason, bool hasSnapshot)
-    {
-        foreach (var n in _thresholds.Concat(_speeds)) n.Enabled = writable;
-        _apply.Enabled = writable;
-        _restore.Enabled = hasSnapshot;
-        _state.Text = hasSnapshot ? $"{reason} A factory table is saved for this fan." : reason;
-    }
-
-    private FanCurve Current() => new(
-        _thresholds.Select(n => (byte)n.Value).ToArray(),
-        _speeds.Select(n => (byte)n.Value).ToArray());
-
-    private void Build(int thresholds, int speeds)
-    {
-        _grid.Controls.Clear();
-        _thresholds.Clear();
-        _speeds.Clear();
-        _grid.ColumnCount = speeds + 1;
-        _grid.Controls.Add(new Label { Text = "Up-threshold °C", AutoSize = true, Margin = new Padding(0, 6, 8, 0) }, 0, 0);
-        _grid.Controls.Add(new Label { Text = "Speed point", AutoSize = true, Margin = new Padding(0, 6, 8, 0) }, 0, 1);
-        for (var i = 0; i < speeds; i++)
-        {
-            if (i < thresholds)
-            {
-                var t = Number();
-                _thresholds.Add(t);
-                _grid.Controls.Add(t, i + 1, 0);
-            }
-            var s = Number();
-            _speeds.Add(s);
-            _grid.Controls.Add(s, i + 1, 1);
-        }
-    }
-
-    private static NumericUpDown Number() => new() { Minimum = 0, Maximum = 255, Width = 56, ReadOnly = true, Increment = 1 };
 }

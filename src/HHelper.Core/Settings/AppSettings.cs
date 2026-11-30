@@ -15,6 +15,12 @@ public sealed class AppSettings
     /// <summary>Keep a custom fan curve on exit instead of restoring the factory table (spec 3.6).</summary>
     public bool KeepFanCurveOnExit { get; set; }
 
+    /// <summary>Performance mode to switch to when the charger is plugged in; null leaves it alone (no switching).</summary>
+    public string? AcPerformanceMode { get; set; }
+
+    /// <summary>Performance mode to switch to on battery; null leaves it alone.</summary>
+    public string? BatteryPerformanceMode { get; set; }
+
     /// <summary>Optional override of the WMI instance name base (the PNP0C14 device instance path).</summary>
     public string? WmiInstanceBaseOverride { get; set; }
 

@@ -203,4 +203,12 @@ public static class ProfileLoader
             return byte.Parse(t.AsSpan(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
         return byte.Parse(t, CultureInfo.InvariantCulture);
     }
+
+    internal static ushort ParseUShort(string text)
+    {
+        var t = text.Trim();
+        if (t.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
+            return ushort.Parse(t.AsSpan(2), NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+        return ushort.Parse(t, CultureInfo.InvariantCulture);
+    }
 }
